@@ -4,6 +4,15 @@ const localKey = document.querySelector('meta[name="local-key"]').content;
 let timer = null;
 let refreshVersion = 0;
 let previousExports = '';
+let loginPopup = null;
+function finishLoginPopup(url) {
+  if (!loginPopup) return;
+  if (!loginPopup.closed) {
+    if (url) loginPopup.location.replace(url);
+    else loginPopup.close();
+  }
+  loginPopup = null;
+}
 function message(text, failed = false) {
   const box = el('message');
   box.textContent = text; box.hidden = !text; box.classList.toggle('error', failed);
@@ -62,6 +71,8 @@ async function refresh() {
     el('fallback').hidden = !link;
     if (link) el('fallback').href = link;
     else el('fallback').removeAttribute('href');
+    if (link) finishLoginPopup(link);
+    else if (!pending) finishLoginPopup();
     if (pending || el('exchange').open) timer = setTimeout(refresh, 1000);
   } catch (e) {
     if (version !== refreshVersion) return;
@@ -98,15 +109,20 @@ el('download-exchange').onclick = async () => {
 async function startLogin(mode) {
   el('go').disabled = true;
   el('app-go').disabled = true;
-  const popup = mode === 'app' ? window.open('about:blank', '_blank') : null;
-  if (popup) popup.opener = null;
+  // Open synchronously during the click; the CLI URL arrives on a later poll.
+  finishLoginPopup();
+  loginPopup = window.open('about:blank', '_blank');
+  if (loginPopup) {
+    loginPopup.opener = null;
+    loginPopup.document.title = 'GitHub 授权';
+    loginPopup.document.body.textContent = '正在获取 GitHub 授权链接，请稍候…';
+  }
   try {
     const started = await api('/api/login', {mode});
-    if (popup && started.verification_url) popup.location.replace(started.verification_url);
-    else if (popup) popup.close();
+    if (started.verification_url) finishLoginPopup(started.verification_url);
     await refresh();
   } catch (e) {
-    if (popup) popup.close();
+    finishLoginPopup();
     message(e.message, true);
     el('go').disabled = false;
     el('app-go').disabled = el('app-options').hidden;

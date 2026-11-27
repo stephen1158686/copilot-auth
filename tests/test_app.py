@@ -300,3 +300,33 @@ class BrowserLoginTests(unittest.TestCase):
                 patch.object(app.subprocess, "Popen", side_effect=capture):
             self.assertEqual(app.native_login(), "Alice")
             find_cli.assert_called_once_with("copilot.exe" if os.name == "nt" else "copilot")
+
+    def test_native_login_reports_failure_without_oauth_secrets(self):
+        popen = app.subprocess.Popen
+        output = ("https://github.com/login/oauth/authorize?state=private-state\n"
+                  "Authorization: Bearer private-bearer\n"
+                  'access_token="private-token" code=private-code\n'
+                  "ghu_fixturesecret github_pat_fixturesecret\n"
+                  "Error: EPERM: operation not permitted, open '/Users/test/.copilot/config.json'")
+        def capture(args, **kwargs):
+            kwargs["env"]["PYTHONIOENCODING"] = "utf-8"
+            return popen([sys.executable, "-c", f"import sys; print({output!r}); sys.exit(1)"], **kwargs)
+        with patch.object(app.shutil, "which", return_value=sys.executable), \
+                patch.object(app.subprocess, "Popen", side_effect=capture):
+            with self.assertRaises(app.Problem) as caught:
+                app.native_login()
+        message = str(caught.exception)
+        self.assertIn("EPERM", message)
+        self.assertIn("config.json", message)
+        for secret in ("private-state", "private-bearer", "private-token", "private-code",
+                       "ghu_fixturesecret", "github_pat_fixturesecret"):
+            self.assertNotIn(secret, message)
+
+    def test_native_login_distinguishes_credential_storage_failure(self):
+        with patch.object(app.shutil, "which", return_value=sys.executable), \
+                patch.object(app.subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = iter(["Login succeeded, but the token was not saved.\n"])
+            process.wait.return_value = 1
+            with self.assertRaisesRegex(app.Problem, "GitHub 授权成功.*保存登录凭据"):
+                app.native_login()

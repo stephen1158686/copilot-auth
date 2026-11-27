@@ -339,9 +339,19 @@ def native_login():
         timer.daemon = True
         timer.start()
         account = None
+        diagnostics = []
         try:
             for raw in process.stdout:
                 line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+                # Keep useful failure details without exposing OAuth URLs or credentials.
+                detail = re.sub(r"https?://\S+", "[URL hidden]", line.strip())
+                detail = re.sub(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+", "[REDACTED]", detail)
+                detail = re.sub(r"(?i)(bearer\s+)\S+", r"\1[REDACTED]", detail)
+                detail = re.sub(r'''(?i)((?:[\w-]*(?:token|secret)|code|code_verifier|state)["']?\s*[:=]\s*["']?)[^\s,"'}]+''',
+                                r"\1[REDACTED]", detail)
+                if detail:
+                    diagnostics.append(detail[:500])
+                    diagnostics = diagnostics[-8:]
                 match = re.search(r"(?:signed in successfully as|logged in as)\s+([A-Za-z0-9-]+)\b", line, re.I)
                 if match and LOGIN.fullmatch(match[1]):
                     account = match[1]
@@ -353,7 +363,12 @@ def native_login():
         finally:
             timer.cancel()
     if rc:
-        raise Problem(f"Copilot 网页登录未完成（退出码 {rc}），请重试。")
+        detail = "\n".join(diagnostics)
+        if "Login succeeded, but the token was not saved" in detail:
+            raise Problem("GitHub 授权成功，但 Copilot CLI 未能保存登录凭据。"
+                          "请确认系统钥匙串可用，并在本机终端中启动本服务；"
+                          "受限环境可能无法访问钥匙串。也可在终端运行 copilot login 查看提示。")
+        raise Problem(f"Copilot 网页登录未完成（退出码 {rc}）。\n{detail}".rstrip())
     if not account:
         raise Problem("CLI 已退出，但未返回可识别的登录账号；可在 Copilot 输入 /user 核对。")
     return account
