@@ -18,10 +18,11 @@ import app
 
 class ScriptExportTests(unittest.TestCase):
     def test_export_requires_the_startup_key_and_local_origin(self):
-        with app.LocalServer((app.HOST, 0), app.Handler) as server:
+        with tempfile.TemporaryDirectory() as folder, app.LocalServer((app.HOST, 0), app.Handler) as server:
             port = server.server_port
             local = f"http://{app.HOST}:{port}"
-            with patch.multiple(app, PORT=port, LOCAL=local), patch.object(app, "run_export", return_value={}) as run:
+            with patch.multiple(app, PORT=port, LOCAL=local, EXPORTS=Path(folder), APP_ID=""), \
+                    patch.object(app, "run_export", return_value={}) as run:
                 worker = threading.Thread(target=server.serve_forever)
                 worker.start()
                 connection = HTTPConnection(app.HOST, port, timeout=5)
@@ -32,6 +33,9 @@ class ScriptExportTests(unittest.TestCase):
                     self.assertNotIn(app.EXPORT_KEY.encode(), response.read())
 
                     headers = {"Origin": local, "X-Local-Key": app.NONCE, "Content-Type": "application/json"}
+                    connection.request("GET", "/api/status", headers=headers)
+                    response = connection.getresponse()
+                    self.assertEqual(json.loads(response.read())["export_shell"], app.EXPORT_SHELL)
                     for supplied, status in (({}, 403), ({"X-Export-Key": "wrong"}, 403),
                                              ({"X-Export-Key": app.EXPORT_KEY, "Origin": "null"}, 403),
                                              ({"X-Export-Key": app.EXPORT_KEY}, 200)):
@@ -58,12 +62,66 @@ class ScriptExportTests(unittest.TestCase):
             self.assertEqual(result["output"].splitlines(), ["中文输出", "stderr"])
             self.assertFalse(result["truncated"])
 
+    @unittest.skipUnless(os.name == "posix", "requires Bash")
+    def test_bash_export_runs_relative_script_and_returns_its_output(self):
+        with tempfile.TemporaryDirectory(prefix="export test & ") as folder:
+            (Path(folder) / "my export.sh").write_bytes(
+                'printf "导出完成" > result.txt\nprintf "stderr\\n" >&2\nexit 7\n'.encode())
+            exports = Path(folder) / "exports"
+            with patch.object(app, "EXPORTS", exports):
+                result = app.run_export('echo start\r\nbash "../my export.sh"')
+            self.assertEqual((exports / "result.txt").read_text(encoding="utf-8"), "导出完成")
+            self.assertEqual(result, {"exit_code": 7, "output": "start\nstderr\n", "truncated": False})
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_bash_timeout_releases_export_lock(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "EXPORTS", Path(folder)):
+            with patch.object(app, "EXPORT_TIMEOUT", 0.2):
+                result = app.run_export("sleep 60 & wait")
+            self.assertIsNone(result["exit_code"])
+            self.assertEqual(app.run_export("echo ready")["output"], "ready\n")
+
+
+class MacConfigurationTests(unittest.TestCase):
+    def test_configuration_uses_keychain_and_persists_client_id_after_success(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "RUNTIME", Path(folder)), \
+                patch("builtins.input", return_value="example-client"), patch("builtins.print"), \
+                patch.object(app.subprocess, "run") as run:
+            client_file = Path(folder) / "github-app-client-id.txt"
+            client_file.write_text("previous", encoding="ascii")
+            run.return_value.returncode = 1
+            with self.assertRaises(app.Problem):
+                app.configure_macos_app()
+            self.assertEqual(client_file.read_text(), "previous")
+            run.return_value.returncode = 0
+            app.configure_macos_app()
+            run.assert_called_with(["/usr/bin/security", "add-generic-password", "-U", "-s",
+                                    app.KEYCHAIN_SERVICE, "-a", "example-client", "-w"])
+            self.assertEqual(client_file.read_text(), "example-client")
+
+    def test_status_only_reads_keychain_metadata_before_exchange(self):
+        with patch.object(app.sys, "platform", "darwin"), \
+                patch.multiple(app, APP_ID="example-client", APP_SECRET=""), \
+                patch.object(app.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            self.assertFalse(app.app_configured())
+            with self.assertRaises(app.Problem):
+                app.client_secret()
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"test-secret\n"
+            self.assertTrue(app.app_configured())
+            lookup = ["/usr/bin/security", "find-generic-password", "-s", app.KEYCHAIN_SERVICE,
+                      "-a", "example-client"]
+            self.assertEqual(run.call_args.args[0], lookup)
+            self.assertEqual(app.client_secret(), "test-secret")
+            self.assertEqual(run.call_args.args[0], lookup + ["-w"])
+
 
 class BrowserLoginTests(unittest.TestCase):
     def setUp(self):
         self.files = tempfile.TemporaryDirectory()
         self.addCleanup(self.files.cleanup)
-        for name, value in (("EXPORTS", Path(self.files.name)/"exports"), ("APP_ID", "test-id"),
+        for name, value in (("EXPORTS", Path(self.files.name).resolve()/"exports"), ("APP_ID", "test-id"),
                             ("APP_SECRET", "test-secret"), ("AUTH", {"state":"idle","message":""}),
                             ("PENDING", {}), ("LAST_EXCHANGE", None)):
             patcher = patch.object(app, name, value)
@@ -100,6 +158,9 @@ class BrowserLoginTests(unittest.TestCase):
             saved = Path(app.AUTH["file"])
             self.assertEqual(saved.parent.parent.name, "alice-42")
             self.assertEqual(saved.read_text(), token)
+            if os.name == "posix":
+                self.assertEqual(saved.stat().st_mode & 0o077, 0)
+                self.assertEqual(saved.parent.stat().st_mode & 0o077, 0)
             self.assertNotIn(token, json.dumps(app.AUTH))
             with self.assertRaises(app.Problem):
                 app.accept_callback({"state":session["state"],"code":["test-code"]})
@@ -234,7 +295,8 @@ class BrowserLoginTests(unittest.TestCase):
             self.assertNotIn("GH_TOKEN", kwargs["env"])
             kwargs["env"]["PYTHONIOENCODING"] = "utf-8"
             return popen([sys.executable,"-c","print('Signed in successfully as Alice.')"],**kwargs)
-        with patch.object(app.shutil, "which", return_value=sys.executable), \
+        with patch.object(app.shutil, "which", return_value=sys.executable) as find_cli, \
                 patch.dict(app.os.environ, {"GH_TOKEN":"fixture"}), \
                 patch.object(app.subprocess, "Popen", side_effect=capture):
             self.assertEqual(app.native_login(), "Alice")
+            find_cli.assert_called_once_with("copilot.exe" if os.name == "nt" else "copilot")

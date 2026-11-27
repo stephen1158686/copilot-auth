@@ -1,4 +1,4 @@
-"""Loopback-only GitHub account login and personal token filing, for Windows."""
+"""Loopback-only GitHub account login and personal token filing."""
 import contextlib
 import base64
 import csv
@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -41,6 +42,8 @@ EXPORT_KEY = secrets.token_urlsafe(32)
 EXPORT_LOCK = threading.Lock()
 EXPORT_TIMEOUT = 600
 EXPORT_OUTPUT_LIMIT = 64 * 1024
+EXPORT_SHELL = "CMD" if os.name == "nt" else "Bash"
+KEYCHAIN_SERVICE = "copilot-auth.github-app"
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 APP_ID = os.getenv("LOCAL_GITHUB_APP_CLIENT_ID", "").strip()
 APP_SECRET = os.getenv("LOCAL_GITHUB_APP_CLIENT_SECRET", "").strip()
@@ -69,13 +72,46 @@ def local_key_path():
 
 
 def app_configured():
+    if not APP_ID or APP_SECRET:
+        return bool(APP_ID and APP_SECRET)
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+                                     "-a", APP_ID], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
     path = local_key_path()
-    return bool(APP_ID and (APP_SECRET or (path and path.is_file())))
+    return bool(os.name == "nt" and path and path.is_file())
+
+
+def configure_macos_app():
+    prompt = f"GitHub App Client ID [{APP_ID}]: " if APP_ID else "GitHub App Client ID: "
+    client_id = input(prompt).strip() or APP_ID
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", client_id):
+        raise Problem("请输入有效的 GitHub App Client ID。")
+    plain_directory(RUNTIME)
+    print("请按钥匙串提示输入 GitHub App Client secret。", flush=True)
+    # A trailing -w asks security to prompt on the terminal without echoing the secret.
+    result = subprocess.run(["/usr/bin/security", "add-generic-password", "-U",
+                             "-s", KEYCHAIN_SERVICE, "-a", client_id, "-w"])
+    if result.returncode:
+        raise Problem("钥匙串未保存应用密钥。")
+    with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
+        client_file = Path(temp) / "github-app-client-id.txt"
+        client_file.write_text(client_id, encoding="ascii")
+        client_file.replace(RUNTIME / client_file.name)
 
 
 def client_secret():
     if APP_SECRET:
         return APP_SECRET
+    if sys.platform == "darwin":
+        result = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+                                 "-a", APP_ID, "-w"], capture_output=True, timeout=30)
+        if result.returncode or not result.stdout.strip():
+            raise Problem("无法读取 GitHub App 密钥。请解锁钥匙串或运行 python3 app.py --configure-app。")
+        return result.stdout.decode("ascii").strip()
     path = local_key_path()
     if not path or not path.is_file():
         raise Problem("请先在本机运行 configure-app.cmd 配置 Client secret。")
@@ -199,7 +235,8 @@ def archive_verified(actual, uid, token):
     destination = folder / version
     try:
         owner_directory(staging)
-        with (staging / "copilot-token.txt").open("x", encoding="ascii") as out:
+        token_file = os.open(staging / "copilot-token.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(token_file, "w", encoding="ascii") as out:
             out.write(token)
             out.flush()
             os.fsync(out.fileno())
@@ -229,31 +266,40 @@ def inventory():
 
 def run_export(script):
     if not isinstance(script, str) or not script.strip() or "\0" in script:
-        raise Problem("请输入有效的 CMD 脚本。")
-    if os.name != "nt":
-        raise Problem("CMD 导出需要 Windows。")
+        raise Problem(f"请输入有效的 {EXPORT_SHELL} 脚本。")
     if not EXPORT_LOCK.acquire(blocking=False):
         raise Problem("已有导出脚本正在运行。")
     try:
         plain_directory(EXPORTS)
         with tempfile.TemporaryDirectory(prefix="copilot-export-") as temp, tempfile.TemporaryFile() as output:
-            batch = Path(temp) / "export.cmd"
             script = script.replace("\r\n", "\n").replace("\r", "\n")
-            with batch.open("w", encoding="utf-8", newline="\r\n") as file:
-                file.write('@"%SystemRoot%\\System32\\chcp.com" 65001 >nul\n' + script + "\n")
-            cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
             env = os.environ.copy()
             env.pop("LOCAL_GITHUB_APP_CLIENT_SECRET", None)
-            env["COPILOT_EXPORT_SCRIPT"] = str(batch)
-            # cmd strips the outer quote pair after /s /c and expands the quoted path once.
-            command = f'"{cmd}" /d /q /e:on /v:off /s /c ""%COPILOT_EXPORT_SCRIPT%""'
-            try:
-                result = subprocess.run(command, executable=cmd, cwd=EXPORTS, env=env,
-                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                        creationflags=subprocess.CREATE_NO_WINDOW, timeout=EXPORT_TIMEOUT)
-                exit_code = result.returncode
-            except subprocess.TimeoutExpired:
-                exit_code = None
+            if os.name == "nt":
+                batch = Path(temp) / "export.cmd"
+                with batch.open("w", encoding="utf-8", newline="\r\n") as file:
+                    file.write('@"%SystemRoot%\\System32\\chcp.com" 65001 >nul\n' + script + "\n")
+                cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                env["COPILOT_EXPORT_SCRIPT"] = str(batch)
+                command = f'"{cmd}" /d /q /e:on /v:off /s /c ""%COPILOT_EXPORT_SCRIPT%""'
+                options = {"executable": cmd, "creationflags": subprocess.CREATE_NO_WINDOW}
+            else:
+                batch = Path(temp) / "export.sh"
+                batch.write_bytes((script + "\n").encode("utf-8"))
+                command = ["/bin/bash", str(batch)]
+                options = {"start_new_session": True}
+            with subprocess.Popen(command, cwd=EXPORTS, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=output, stderr=subprocess.STDOUT, **options) as process:
+                try:
+                    exit_code = process.wait(timeout=EXPORT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        process.kill()
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    exit_code = None
             output.seek(0)
             captured = output.read(EXPORT_OUTPUT_LIMIT + 1)
         return {"exit_code": exit_code, "output": captured[:EXPORT_OUTPUT_LIMIT].decode("utf-8", "replace"),
@@ -277,8 +323,10 @@ def expire_wait():
 
 
 def native_login():
-    cli = shutil.which("copilot.exe") or r"D:\google_download\copilot-win32-x64\copilot.exe"
-    if not Path(cli).is_file():
+    cli = shutil.which("copilot.exe" if os.name == "nt" else "copilot")
+    if not cli and os.name == "nt":
+        cli = r"D:\google_download\copilot-win32-x64\copilot.exe"
+    if not cli or not Path(cli).is_file():
         raise Problem("未找到 Copilot CLI。请安装并加入 Path。")
     env = {k: v for k, v in os.environ.items() if k.upper() not in {
         "GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "GH_HOST", "COPILOT_GH_HOST",
@@ -336,7 +384,7 @@ def start_login(mode="cli"):
     def worker():
         try:
             account = native_login()
-            set_status("done", f"已登录 {account}，可直接使用本机 Copilot CLI。凭据保存在 Windows 凭据管理器中。", login=account)
+            set_status("done", f"已登录 {account}，可直接使用本机 Copilot CLI。", login=account)
         except Problem as error:
             set_status("error", str(error))
         except Exception as error:
@@ -438,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "尚未收到令牌兑换请求的 HTTP 响应。"})
                 return self.reply(200, exchange_saz(trace), "application/octet-stream")
             return self.reply(200, {"auth": status, "exports": inventory(), "portable": app_configured(),
-                                    "exchange": trace, "export_dir": str(EXPORTS)})
+                                    "exchange": trace, "export_dir": str(EXPORTS), "export_shell": EXPORT_SHELL})
         self.reply(404, {})
 
     def do_POST(self):
@@ -455,7 +503,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             limit = 64 * 1024 if export else 8192
             if export and length > limit:
-                raise Problem("CMD 脚本过长，请缩短后重试。")
+                raise Problem("导出脚本过长，请缩短后重试。")
             if not 0 < length <= limit or self.headers.get_content_type() != "application/json":
                 raise Problem("无效请求。")
             data = json.loads(self.rfile.read(length))
@@ -483,6 +531,14 @@ class LocalServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    if "--configure-app" in sys.argv:
+        if sys.platform != "darwin":
+            sys.exit("Windows 上请使用 configure-app.cmd。" if os.name == "nt" else "此配置入口需要 macOS 钥匙串。")
+        try:
+            configure_macos_app()
+        except (Problem, OSError, EOFError) as error:
+            sys.exit(str(error))
+        sys.exit(0)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     with LocalServer((HOST, PORT), Handler) as server:

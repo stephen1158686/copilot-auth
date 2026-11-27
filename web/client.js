@@ -44,6 +44,11 @@ async function refresh() {
       ? trace.method + ' ' + trace.url + '\nContent-Type: ' + trace.content_type + '\n\n' + trace.body : '';
     el('download-exchange').hidden = !trace || trace.status === null;
     const currentExports = JSON.stringify(info.exports);
+    el('export-label').textContent = info.export_shell + ' 脚本';
+    el('windows-export-hint').hidden = info.export_shell !== 'CMD';
+    if (info.export_shell === 'Bash') {
+      el('export-hint').textContent = '脚本在上方目录运行。项目根目录里的 Shell 脚本可以用 bash "../脚本名.sh" 调用。';
+    }
     el('export-folder').textContent = info.export_dir;
     if (currentExports !== previousExports) {
       draw(info.exports);
@@ -143,13 +148,13 @@ el('export-form').addEventListener('submit', async event => {
   exportButton.disabled = true;
   exportStatus.hidden = false;
   exportStatus.classList.remove('error');
-  exportStatus.textContent = '正在运行 CMD 脚本…';
+  exportStatus.textContent = '正在运行导出脚本…';
   exportOutput.hidden = true;
   exportOutput.textContent = '';
   try {
     const result = await api('/api/export', {script}, {'X-Export-Key': exportKey});
     const {exit_code: code, output, truncated} = result;
-    exportStatus.textContent = code === null ? '脚本运行超时，CMD 已停止。'
+    exportStatus.textContent = code === null ? '脚本运行超时。'
       : code === 0 ? '脚本执行完成（退出码 0）。' : `脚本执行失败（退出码 ${code}）。`;
     exportStatus.classList.toggle('error', code !== 0);
     exportOutput.textContent = output + (truncated ? '\n[输出过长，已截断]' : '');
