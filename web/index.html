@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="local-key" content="__LOCAL_NONCE__"><title>Copilot · 本地授权</title><link rel="stylesheet" href="/style.css"><script defer src="/client.js"></script></head>
+<body><header><div class="wrap brand"><span class="mark" aria-hidden="true">⌘</span><strong>Copilot<span> / 本地授权</span></strong><small>127.0.0.1</small></div></header>
+<main class="wrap"><h1>浏览器登录授权</h1><p class="lead">在 GitHub 选择账号并授权，完成后在这里查看结果。</p>
+<div class="layout"><section class="panel"><h2>登录本机 Copilot CLI</h2><p class="note">使用 Copilot 官方客户端打开浏览器，授权后凭据保存在 Windows 凭据管理器中。</p>
+<button id="go" type="button" class="primary" disabled>打开 GitHub 授权页</button>
+<div id="message" role="status" aria-live="polite" hidden></div>
+<a id="fallback" target="_blank" rel="noreferrer noopener" hidden>重新打开本次授权页 ↗</a>
+<details id="app-options" hidden><summary>使用已配置的 GitHub App 导出文件</summary>
+<p class="hint">授权给此应用后，网页会核对账号并保存该应用收到的用户令牌。</p>
+<button id="app-go" type="button" disabled>授权给应用并保存文件</button></details>
+<details id="exchange" hidden><summary>实时查看 /login/oauth/access_token</summary>
+<p class="hint">展开时每秒更新，显示本地 GitHub App 最近一次发送的兑换请求。</p>
+<p id="exchange-status" class="hint"></p>
+<pre id="exchange-body" hidden></pre>
+<button type="button" id="download-exchange" hidden>下载 Fiddler 会话（.saz）</button></details>
+</section><section class="panel records"><div class="pair"><h2>GitHub App 导出文件</h2><button id="refresh" class="quiet" type="button">刷新</button></div>
+<div id="list"></div><div class="folder"><span>网页导出目录</span><code id="export-folder">exports</code></div>
+<p class="hint">之前用 PowerShell 脚本导出的文件，默认保存在 <code>%LOCALAPPDATA%\Copilot-Token-Exports</code>。</p>
+<form id="export-form">
+<label for="export-script">CMD 脚本</label>
+<p id="export-hint" class="hint">脚本在上方目录运行。用文件名即可将结果写入此目录。</p>
+<textarea id="export-script" rows="5" spellcheck="false" required aria-describedby="export-hint" placeholder="echo 导出完成"></textarea>
+<p id="export-access" class="hint" hidden>请通过启动窗口里的链接打开页面以启用导出。</p>
+<button id="export-go" class="primary" type="submit" disabled>导出</button>
+<p id="export-status" class="hint" role="status" aria-live="polite" hidden></p>
+<pre id="export-output" hidden></pre>
+</form></section></div></main></body></html>
